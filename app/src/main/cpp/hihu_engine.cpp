@@ -1,0 +1,521 @@
+#include <cfloat>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <vector>
+#include <csignal>
+
+constexpr uintptr_t RVA_GAME_FACADE_TYPEINFO = 0xa872380;
+constexpr uintptr_t OFFSET_STATIC_FIELDS     = 0xB8;
+constexpr uintptr_t MIN_USER_ADDR_64         = 0x1000000000ULL;
+
+struct Vector3 { float x, y, z; float DistanceTo(const Vector3& o) const { float dx=x-o.x, dy=y-o.y, dz=z-o.z; return std::sqrt(dx*dx+dy*dy+dz*dz); } };
+struct Vector2 { float x, y; };
+struct Matrix4x4 { float m[4][4]; };
+struct EnemyInfo { std::string name; uint16_t health; Vector3 pos; Vector3 base; float distance; };
+
+inline bool is_valid_ptr(uintptr_t ptr) { return ptr >= MIN_USER_ADDR_64; }
+
+bool read_bytes(int pid, uintptr_t remote_addr, void* local_buf, size_t size) {
+    if (pid <= 0 || size == 0 || !is_valid_ptr(remote_addr) || local_buf == nullptr) return false;
+    if (size > std::numeric_limits<uintptr_t>::max() - remote_addr) return false;
+    size_t bytes_read = 0;
+    while (bytes_read < size) {
+        struct iovec local_iov { static_cast<uint8_t*>(local_buf) + bytes_read, size - bytes_read };
+        struct iovec remote_iov { reinterpret_cast<void*>(remote_addr + bytes_read), size - bytes_read };
+        ssize_t nread = process_vm_readv(pid, &local_iov, 1, &remote_iov, 1, 0);
+        if (nread < 0) { if (errno == EINTR) continue; return false; }
+        if (nread <= 0) return false;
+        bytes_read += static_cast<size_t>(nread);
+    }
+    return true;
+}
+
+template <typename T> bool try_read(int pid, uintptr_t address, T& out_val) { return read_bytes(pid, address, &out_val, sizeof(T)); }
+uintptr_t read_pointer(int pid, uintptr_t address) { uintptr_t p=0; try_read(pid, address, p); return p; }
+
+bool process_matches_package(int pid, const std::string& package_name) {
+    if (pid <= 0) return false;
+    std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+    if (!f.is_open()) return false;
+    std::string cmd; std::getline(f, cmd, '\0'); return cmd == package_name;
+}
+
+int get_pid_by_package(const std::string& package_name) {
+    DIR* dir = opendir("/proc"); if (!dir) return -1;
+    int found = -1; struct dirent* e;
+    while ((e = readdir(dir)) != nullptr) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        int pid = std::atoi(e->d_name);
+        if (process_matches_package(pid, package_name)) { found = pid; break; }
+    }
+    closedir(dir); return found;
+}
+
+// Base = baris terakhir libil2cpp.so dengan r--p offset 0 (perilaku versi yang terbukti jalan).
+uintptr_t get_module_base(int pid, const std::string& module_name) {
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    if (!maps.is_open()) return 0;
+    std::string line; uintptr_t base_addr = 0;
+    while (std::getline(maps, line)) {
+        if (line.find(module_name) == std::string::npos) continue;
+        if (line.find("r--p 00000000") == std::string::npos) continue;
+        size_t dash = line.find('-');
+        if (dash == std::string::npos) continue;
+        base_addr = std::strtoull(line.substr(0, dash).c_str(), nullptr, 16);
+    }
+    return base_addr;
+}
+
+std::string get_object_class_name(int pid, uintptr_t obj_ptr) {
+    if (!is_valid_ptr(obj_ptr)) return "";
+    uintptr_t klass = read_pointer(pid, obj_ptr);
+    if (!is_valid_ptr(klass)) return "";
+    uintptr_t name_ptr = read_pointer(pid, klass + 0x10);
+    if (!is_valid_ptr(name_ptr)) return "";
+    char buf[64]{}; if (!read_bytes(pid, name_ptr, buf, 63)) return "";
+    return std::string(buf);
+}
+
+std::string read_il2cpp_string(int pid, uintptr_t str_ptr) {
+    if (!is_valid_ptr(str_ptr)) return "";
+    int32_t len = 0; if (!try_read(pid, str_ptr + 0x10, len) || len <= 0 || len > 128) return "";
+    std::vector<uint16_t> buf(len, 0);
+    if (!read_bytes(pid, str_ptr + 0x14, buf.data(), len * 2)) return "";
+    std::string out; for (int i = 0; i < len; i++) { if (buf[i] >= 32 && buf[i] < 127) out.push_back((char)buf[i]); }
+    return out;
+}
+
+bool try_get_player_pos(int pid, uintptr_t ent_ptr, Vector3& out) {
+    uintptr_t tr_m = read_pointer(pid, ent_ptr + 0x58); if (!is_valid_ptr(tr_m)) return false;
+    uintptr_t tr_n = read_pointer(pid, tr_m + 0x10); if (!is_valid_ptr(tr_n)) return false;
+    uintptr_t mat_p = read_pointer(pid, tr_n + 0x38); if (!is_valid_ptr(mat_p)) return false;
+    if (!try_read(pid, mat_p + 0x90, out)) return false;
+    return !(out.x == 0.0f && out.y == 0.0f && out.z == 0.0f) && std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+}
+
+bool try_get_player_hp(int pid, uintptr_t ent_ptr, uint16_t& out_hp) {
+    uintptr_t pool = read_pointer(pid, ent_ptr + 0x70); if (!is_valid_ptr(pool)) return false;
+    uintptr_t data = read_pointer(pid, pool + 0x10); if (!is_valid_ptr(data)) return false;
+    uintptr_t rep0 = read_pointer(pid, data + 0x20); if (!is_valid_ptr(rep0)) return false;
+    return try_read(pid, rep0 + 0x18, out_hp);
+}
+
+// Batch 6: heuristik sederhana sebuah pointer mirip Transform managed (UnityEngine.Object).
+// Il2Cpp object: klass @0x0, m_CachedPtr (native) @0x10.
+static bool looks_like_transform_ptr(int pid, uintptr_t p) {
+    if (!is_valid_ptr(p)) return false;
+    uintptr_t native = read_pointer(pid, p + 0x10);
+    return is_valid_ptr(native);
+}
+
+// Batch 6: scanner array tulang (bone hierarchy).
+// Scan entitas Player dan transform root-nya di rentang 0x100..0x800 (step 8 byte, ARM64).
+// Dua bentuk yang dicari:
+//   A) Il2CppArray<Transform>: length @arr+0x10, elemen @arr+0x18
+//   B) Blok pointer native mentah (mis. data std::vector / native bone array)
+void ScanBones(int pid, uintptr_t ent_ptr) {
+    uintptr_t roots[2]; int nRoots = 0;
+    roots[nRoots++] = ent_ptr;
+    uintptr_t transform_root = read_pointer(pid, ent_ptr + 0x58); // m_CachedTransform
+    if (is_valid_ptr(transform_root)) roots[nRoots++] = transform_root;
+
+    for (int b = 0; b < nRoots; ++b) {
+        const char* tag = (b == 0) ? "ENT" : "TR";
+        uintptr_t base = roots[b];
+
+        for (uint64_t off = 0x100; off <= 0x800; off += 8) {
+            uintptr_t arr = read_pointer(pid, base + off);
+            if (!is_valid_ptr(arr)) continue;
+
+            // A) Il2CppArray<Transform>: header length di +0x10, data mulai +0x18
+            int32_t len = 0;
+            if (try_read(pid, arr + 0x10, len) && len >= 2 && len <= 128) {
+                int hits = 0;
+                const int probe = len < 24 ? len : 24;
+                for (int i = 0; i < probe; ++i) {
+                    uintptr_t el = read_pointer(pid, arr + 0x18 + i * 8);
+                    if (looks_like_transform_ptr(pid, el)) ++hits;
+                }
+                if (hits >= 3) {
+                    std::printf("[BONE_SCAN] %s Candidate Offset: 0x%lx | Array Ptr: 0x%lx | Length: %d (managed array, hits=%d)\n",
+                                tag, (unsigned long)off, (unsigned long)arr, len, hits);
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+
+            // B) Blok pointer native mentah: 16 slot pertama harus berisi pointer mirip Transform
+            int hits = 0;
+            for (int i = 0; i < 16; ++i) {
+                uintptr_t el = read_pointer(pid, arr + i * 8);
+                if (looks_like_transform_ptr(pid, el)) ++hits;
+            }
+            if (hits >= 4) {
+                std::printf("[BONE_SCAN] %s Candidate Offset: 0x%lx | Array Ptr: 0x%lx | Length: %d (native ptr block, hits=%d)\n",
+                            tag, (unsigned long)off, (unsigned long)arr, hits, hits);
+                std::fflush(stdout);
+            }
+        }
+    }
+}
+
+// WorldToScreen: kolom-maju (column-major) sesuai layout matriks Unity.
+bool WorldToScreen(const Vector3& pos, const Matrix4x4& view, const Matrix4x4& proj, float w, float h, Vector2& out) {
+    // World -> Camera space
+    float cx = pos.x*view.m[0][0] + pos.y*view.m[0][1] + pos.z*view.m[0][2] + view.m[0][3];
+    float cy = pos.x*view.m[1][0] + pos.y*view.m[1][1] + pos.z*view.m[1][2] + view.m[1][3];
+    float cz = pos.x*view.m[2][0] + pos.y*view.m[2][1] + pos.z*view.m[2][2] + view.m[2][3];
+    float cw = pos.x*view.m[3][0] + pos.y*view.m[3][1] + pos.z*view.m[3][2] + view.m[3][3];
+
+    if (cw < 0.1f) return false;
+
+    // Camera -> Clip space
+    float clipX = cx*proj.m[0][0] + cy*proj.m[1][0] + cz*proj.m[2][0] + cw*proj.m[3][0];
+    float clipY = cx*proj.m[0][1] + cy*proj.m[1][1] + cz*proj.m[2][1] + cw*proj.m[3][1];
+    float clipW = cx*proj.m[0][3] + cy*proj.m[1][3] + cz*proj.m[2][3] + cw*proj.m[3][3];
+
+    if (clipW < 0.1f) return false;
+
+    float ndcX = clipX / clipW;
+    float ndcY = clipY / clipW;
+
+    out.x = (w / 2.0f) * (ndcX + 1.0f);
+    out.y = (h / 2.0f) * (1.0f - ndcY);
+
+    // Buang titik di luar frustum biar koordinat nggak jadi angka jutaan.
+    if (ndcX < -1.25f || ndcX > 1.25f || ndcY < -1.25f || ndcY > 1.25f) return false;
+    if (std::isnan(out.x) || std::isnan(out.y)) return false;
+    return true;
+}
+
+struct StaticInfo {
+    uintptr_t typeInfo = 0; // *(base + RVA)
+    uintptr_t klass    = 0; // kandidat Il2CppClass
+    uintptr_t fields   = 0; // pointer static_fields
+    int fieldsOff      = -1;
+};
+
+bool resolve_game_facade_static(int pid, uintptr_t base, StaticInfo& out) {
+    out.typeInfo = read_pointer(pid, base + RVA_GAME_FACADE_TYPEINFO);
+    if (!is_valid_ptr(out.typeInfo)) return false;
+
+    // RVA typeinfo kadang menunjuk langsung ke Il2CppClass, kadang ke pointer-nya dulu.
+    uintptr_t k1 = read_pointer(pid, out.typeInfo);
+    out.klass = is_valid_ptr(k1) ? k1 : out.typeInfo;
+    if (!is_valid_ptr(out.klass)) return false;
+
+    // Offset static_fields di Il2CppClass bisa bergeser antar versi Unity/IL2CPP.
+    // Coba offset bawaan dulu, lalu scan kandidat, validasi lewat CurrentMatchGame di +0x8.
+    static const int kCandidates[] = {
+        0xB8, 0x88, 0x90, 0x98, 0xA0, 0xA8, 0xB0,
+        0xC0, 0xC8, 0xD0, 0xD8, 0xE0, 0xE8, 0xF0, 0xF8, 0x100, 0x108
+    };
+    for (int off : kCandidates) {
+        uintptr_t cand = read_pointer(pid, out.klass + off);
+        if (!is_valid_ptr(cand)) continue;
+        out.fields = cand; out.fieldsOff = off;
+        uintptr_t mg = read_pointer(pid, cand + 0x8); // GameFacade.CurrentMatchGame
+        if (is_valid_ptr(mg)) return true;           // terverifikasi
+    }
+    // Di lobby match_game bisa null; selama fields-nya valid, terima agar turun ke NO_MATCH, bukan NO_STATIC.
+    return is_valid_ptr(out.fields);
+}
+
+void emit_waiting(const std::string& reason = "WAITING") {
+    // Format tetap 6 field: fields[0]=WAITING, fields[1]=alasan stage
+    std::printf("WAITING|%s|0|0.00|0.00|0.00\n", reason.c_str());
+    std::fflush(stdout);
+}
+std::string sanitize(const std::string& v) { std::string r; for (char c : v) { if (c == '|' || c == '\n' || c == '\r') r += '_'; else if (c >= 32 && c != 127) r += c; } return r; }
+
+static bool BlockFinite(const Matrix4x4& m) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            if (!std::isfinite(m.m[r][c])) return false;
+    return true;
+}
+
+// Validasi blok rotasi ortonormal (dipakai untuk rawA = cameraToWorld).
+static bool IsRotationLike(const Matrix4x4& m) {
+    auto rowNorm = [](const float* r) { return std::sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]); };
+    float n0 = rowNorm(m.m[0]), n1 = rowNorm(m.m[1]), n2 = rowNorm(m.m[2]);
+    if (!(n0 > 0.9f && n0 < 1.1f && n1 > 0.9f && n1 < 1.1f && n2 > 0.9f && n2 < 1.1f)) return false;
+    float d01 = m.m[0][0]*m.m[1][0] + m.m[0][1]*m.m[1][1] + m.m[0][2]*m.m[1][2];
+    float d02 = m.m[0][0]*m.m[2][0] + m.m[0][1]*m.m[2][1] + m.m[0][2]*m.m[2][2];
+    float d12 = m.m[1][0]*m.m[2][0] + m.m[1][1]*m.m[2][1] + m.m[1][2]*m.m[2][2];
+    return std::fabs(d01) < 0.05f && std::fabs(d02) < 0.05f && std::fabs(d12) < 0.05f;
+}
+
+static Matrix4x4 TransposeM(const Matrix4x4& a) {
+    Matrix4x4 b{};
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            b.m[r][c] = a.m[c][r];
+    return b;
+}
+
+int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+    const std::string pkg = (argc > 1) ? argv[1] : "com.dts.freefiremax";
+    const float yOffset = (argc > 3) ? static_cast<float>(std::atof(argv[3])) : 1.1f; // meter Y ke titik badan
+    int pid = -1; uintptr_t base = 0, gf_static = 0;
+    std::vector<uint8_t> raw_entries; std::vector<uintptr_t> player_ptrs;
+
+    // Anti-kedip: cache entitas/posisi/warna lokal terakhir + streak kegagalan transient.
+    // C++ tidak memakai GC/free; vector di bawah dipakai ulang, bukan alokasi per-frame.
+    static int failStreak = 0;
+    static uintptr_t last_local_ent = 0;
+    static Vector3 last_local_pos{0,0,0};
+    static std::string last_local_color;
+
+    while (true) {
+        // Gagal sebentar (1 tick) tidak langsung mengirim WAITING; UI mempertahankan frame lama.
+        auto silentWait = [&](const char* reason, int us) {
+            if (++failStreak >= 12) emit_waiting(reason);
+            usleep(us);
+        };
+
+        if (pid <= 0 || !process_matches_package(pid, pkg)) { pid = get_pid_by_package(pkg); base = 0; gf_static = 0; if (pid <= 0) { silentWait("NO_PID", 500000); continue; } }
+        if (!is_valid_ptr(base)) { base = get_module_base(pid, "libil2cpp.so"); if (!is_valid_ptr(base)) { silentWait("NO_BASE", 500000); continue; } }
+        if (!is_valid_ptr(gf_static)) {
+            StaticInfo si;
+            if (!resolve_game_facade_static(pid, base, si)) {
+                static int sDbgTick = 0;
+                if (sDbgTick++ % 20 == 0) {
+                    std::printf("[STATIC_DBG] base=0x%lx typeInfo=0x%lx klass=0x%lx fields=0x%lx off=0x%x\n",
+                                (unsigned long)base, (unsigned long)si.typeInfo,
+                                (unsigned long)si.klass, (unsigned long)si.fields, si.fieldsOff);
+                    std::fflush(stdout);
+                }
+                silentWait("NO_STATIC", 250000); continue;
+            }
+            gf_static = si.fields;
+        }
+
+        uintptr_t match_game = read_pointer(pid, gf_static + 0x8); if (!is_valid_ptr(match_game)) match_game = read_pointer(pid, gf_static + 0x0);
+        if (!is_valid_ptr(match_game)) { gf_static = 0; silentWait("NO_MATCH", 250000); continue; }
+
+        uintptr_t dict_ptr = read_pointer(pid, match_game + 0xc0);
+        if (!is_valid_ptr(dict_ptr)) { silentWait("NO_DICT", 500000); continue; }
+        uintptr_t entries = read_pointer(pid, dict_ptr + 0x18); int32_t count = 0;
+        if (!is_valid_ptr(entries) || !try_read(pid, dict_ptr + 0x20, count) || count <= 0 || count > 512) { silentWait("NO_ENTRIES", 250000); continue; }
+
+        size_t buf_sz = count * 24; if (raw_entries.size() < buf_sz) raw_entries.resize(buf_sz);
+        // Retry sekali untuk bulk read; gagal dua kali baru dihitung sebagai kegagalan.
+        if (!read_bytes(pid, entries + 0x20, raw_entries.data(), buf_sz) &&
+            !read_bytes(pid, entries + 0x20, raw_entries.data(), buf_sz)) {
+            silentWait("NO_READ", 150000); continue;
+        }
+        failStreak = 0; // tick berhasil membaca dict, reset hitungan kegagalan
+
+        player_ptrs.clear();
+        Vector3 local_pos{0,0,0};
+        int32_t local_team = 0;   // dump.cs: Player 0x438 = Int32
+        uint32_t local_mode = 0;  // dump.cs: Player 0x43c = UInt32 TeamModeID
+        bool found_local = false, found_team = false;
+        uintptr_t local_ent = 0;
+
+        for (int32_t i = 0; i < count; i++) {
+            size_t off = i * 24; int32_t hash = 0; std::memcpy(&hash, raw_entries.data() + off, 4); if (hash < 0) continue;
+            uintptr_t ent = 0; std::memcpy(&ent, raw_entries.data() + off + 0x10, 8); if (!is_valid_ptr(ent)) continue;
+            if (get_object_class_name(pid, ent).find("Player") == std::string::npos) continue;
+
+            uint8_t is_local = 0; if (!try_read(pid, ent + 0x428, is_local)) continue;
+            if (is_local != 0) {
+                local_ent = ent;
+                if (try_get_player_pos(pid, ent, local_pos)) found_local = true;
+                found_team = try_read(pid, ent + 0x438, local_team);
+                try_read(pid, ent + 0x43c, local_mode);
+            } else { player_ptrs.push_back(ent); }
+        }
+
+        // Warna tim lokal (Player.TeamColorStr // 0x820 di dump.cs) -> pembanding utama
+        std::string local_color;
+        if (local_ent) local_color = read_il2cpp_string(pid, read_pointer(pid, local_ent + 0x820));
+
+        // Cache entitas lokal: kalau 1 tick gagal baca flag 0x428, pakai data terakhir dulu.
+        if (!found_local) {
+            if (last_local_ent) {
+                local_ent = last_local_ent;
+                local_pos = last_local_pos;
+                if (local_color.empty()) local_color = last_local_color;
+                found_local = true;
+            } else {
+                silentWait("NO_LOCAL", 150000); continue;
+            }
+        } else {
+            last_local_ent = local_ent;
+            last_local_pos = local_pos;
+            if (!local_color.empty()) last_local_color = local_color;
+        }
+
+        // Ringkasan tahap + nilai tim lokal, dicetak tiap ~30 tick
+        static int bootTick = 0;
+        if (bootTick++ % 30 == 0) {
+            std::printf("[DBG_BOOT] pid=%d base=0x%lx static=0x%lx match=0x%lx dict=0x%lx count=%d local=%d players=%zu myT438=%d myMode=%u teamOk=%d myColor=%s\n",
+                        pid, (unsigned long)base, (unsigned long)gf_static, (unsigned long)match_game,
+                        (unsigned long)dict_ptr, count, (int)found_local, player_ptrs.size(),
+                        local_team, local_mode, (int)found_team,
+                        local_color.empty() ? "-" : local_color.c_str());
+            // Mentah byte 0x430..0x447 entity lokal untuk memetakan posisi field tim yang sebenarnya
+            if (local_ent) {
+                uint8_t raw[0x18]{};
+                if (read_bytes(pid, local_ent + 0x430, raw, sizeof(raw))) {
+                    std::printf("[LOCAL_RAW]");
+                    for (uint8_t b : raw) std::printf(" %02x", b);
+                    std::printf("\n");
+                }
+            }
+            std::fflush(stdout);
+        }
+
+        // --- Matriks kamera POV ---
+        Matrix4x4 viewMatrix{}, projMatrix{};
+        bool found_matrix = false;
+        uintptr_t cam_mgr = read_pointer(pid, match_game + 0xd8);
+        if (is_valid_ptr(cam_mgr)) {
+            uintptr_t cam_ptr = read_pointer(pid, cam_mgr + 0x20); // kamera POV aktif
+            if (is_valid_ptr(cam_ptr)) {
+                uintptr_t native_cam = read_pointer(pid, cam_ptr + 0x10);
+                if (is_valid_ptr(native_cam)) {
+                    Matrix4x4 rawA{}, rawB{};
+                    if (try_read(pid, native_cam + 0x80, rawA) &&
+                        try_read(pid, native_cam + 0xC0, rawB) &&
+                        BlockFinite(rawA) && IsRotationLike(rawA) &&
+                        BlockFinite(rawB)) {
+                        viewMatrix = TransposeM(rawA); // rawA = cameraToWorld -> transpose = view
+                        projMatrix = rawB;
+                        found_matrix = true;
+                    }
+                }
+            }
+        }
+
+        // Mode filter berdasarkan warna tim (TeamColorStr // 0x820):
+        // STRICT   : warna lokal terbaca -> skip entity dengan warna sama (temen satu tim)
+        // FALLBACK : warna lokal kosong   -> skip entity < 8 m (asumsi temen spawn bareng)
+        const bool strictColorMode = !local_color.empty();
+        static int teamDbgTick = 0;
+        const bool teamDbgEnabled = (teamDbgTick++ % 10 == 0); // throttle ~3x/detik
+
+        // AimLine = musuh terdekat (cikal bakal aimbot); ESP Line = semua musuh valid.
+        EnemyInfo nearest{"None", 0, {0,0,0}, {0,0,0}, FLT_MAX};
+        bool found_enemy = false;
+        bool anyEnemy = false;
+
+        for (uintptr_t ent : player_ptrs) {
+            uint8_t dead = 0; if (!try_read(pid, ent + 0x7c, dead) || dead != 0) continue;
+
+            Vector3 e_base{}; if (!try_get_player_pos(pid, ent, e_base)) continue;
+            float dist = local_pos.DistanceTo(e_base);
+            if (!std::isfinite(dist)) continue;
+            if (dist <= 1.0f || dist >= 100.0f) continue; // rentang ESP: 1..100 meter
+
+            // Field angka 0x438/0x43c hanya dicatat di log; filter tim pakai warna.
+            int32_t enemy_team = 0;
+            bool enemyTeamOk = try_read(pid, ent + 0x438, enemy_team);
+            uint32_t team_mode = 0;
+            try_read(pid, ent + 0x43c, team_mode);
+            std::string color = read_il2cpp_string(pid, read_pointer(pid, ent + 0x820));
+
+            const char* skipReason = nullptr;
+            if (strictColorMode && !color.empty() && color == local_color) skipReason = "SKIP=TEAMMATE";
+            else if (!strictColorMode && dist < 8.0f)                    skipReason = "SKIP=NEAR_SPAWN";
+
+            if (teamDbgEnabled) {
+                std::string nmDbg = read_il2cpp_string(pid, read_pointer(pid, ent + 0x4a0));
+                if (nmDbg.empty()) nmDbg = get_object_class_name(pid, ent);
+                // [TEAM_DBG] Nama | T438=X mode=Y color=C | MyColor=D | dist=W | KEEP/SKIP
+                std::printf("[TEAM_DBG] %s | T438=%d mode=%u color=%s | MyColor=%s | dist=%.2f | %s\n",
+                            nmDbg.c_str(), enemyTeamOk ? enemy_team : -1, team_mode,
+                            color.empty() ? "-" : color.c_str(),
+                            local_color.empty() ? "-" : local_color.c_str(),
+                            dist, skipReason ? "SKIP" : "KEEP");
+                std::fflush(stdout);
+            }
+            if (skipReason) continue;
+
+            // Batch 6: scanner tulang ~5 detik sekali (loop ~33ms/tick => 150 tick ≈ 5 dtk),
+            // hanya dijalankan untuk musuh valid pertama tiap siklus agar tidak membebani frame.
+            static int boneScanTick = 0;
+            if (boneScanTick++ >= 150) {
+                boneScanTick = 0;
+                ScanBones(pid, ent);
+            }
+
+            Vector3 e_pos = e_base;
+            e_pos.y += yOffset;
+
+            // AimLine: simpan musuh terdekat (tidak bergantung apakah terlihat di layar)
+            if (dist < nearest.distance) {
+                uint16_t hpN = 0;
+                bool hpOk = try_get_player_hp(pid, ent, hpN);
+                nearest.distance = dist;
+                nearest.pos      = e_pos;
+                nearest.base     = e_base;
+                nearest.name     = read_il2cpp_string(pid, read_pointer(pid, ent + 0x4a0));
+                nearest.health   = hpOk ? hpN : 0;
+                found_enemy      = true;
+            }
+
+            // Batch 3: kepala (e_base + 1.7m) dan kaki (e_base). e_pos (dada) tetap untuk AimLine.
+            Vector3 head_pos = e_base; head_pos.y += 1.7f;
+            Vector3 foot_pos = e_base;
+
+            Vector2 sp_head{-1.0f, -1.0f};
+            Vector2 sp_foot{-1.0f, -1.0f};
+            if (!found_matrix ||
+                !WorldToScreen(head_pos, viewMatrix, projMatrix, 1920.0f, 1080.0f, sp_head) ||
+                !WorldToScreen(foot_pos, viewMatrix, projMatrix, 1920.0f, 1080.0f, sp_foot)) continue;
+            // Validasi: kedua titik (kepala & kaki) harus masuk area layar 1920x1080
+            if (sp_head.x < 0.0f || sp_head.x > 1920.0f || sp_head.y < 0.0f || sp_head.y > 1080.0f) continue;
+            if (sp_foot.x < 0.0f || sp_foot.x > 1920.0f || sp_foot.y < 0.0f || sp_foot.y > 1080.0f) continue;
+            // Sanity: kepala harus di atas kaki (Y kecil = atas). Buang tick matriks kamera liar/transisi.
+            if (sp_head.y >= sp_foot.y) continue;
+
+            uint16_t hp = 0; try_get_player_hp(pid, ent, hp);
+            std::string nm = read_il2cpp_string(pid, read_pointer(pid, ent + 0x4a0));
+            if (nm.empty()) nm = get_object_class_name(pid, ent);
+            nm = sanitize(nm); if (nm.empty()) nm = "UNKNOWN";
+
+            // Format ESP: ENEMY|Nama|HP|HeadX|HeadY|FootX|FootY|Jarak
+            std::printf("ENEMY|%s|%u|%.1f|%.1f|%.1f|%.1f|%.2f\n",
+                        nm.c_str(), hp, sp_head.x, sp_head.y, sp_foot.x, sp_foot.y, dist);
+            std::fflush(stdout);
+            anyEnemy = true;
+        }
+
+        // Output AimLine (format lama 6 field) untuk musuh terdekat
+        if (found_enemy) {
+            std::string sn = sanitize(nearest.name); if (sn.empty()) sn = "UNKNOWN";
+            Vector2 sp{-1.0f, -1.0f};
+            bool w2s_ok = found_matrix && WorldToScreen(nearest.pos, viewMatrix, projMatrix, 1920.0f, 1080.0f, sp);
+
+            if (!found_matrix || !w2s_ok)
+                std::printf("%s|%u|NO_CAM|NO_CAM|0.0|%.2f\n", sn.c_str(), nearest.health, nearest.distance);
+            else
+                std::printf("%s|%u|%.1f|%.1f|0.0|%.2f\n", sn.c_str(), nearest.health, sp.x, sp.y, nearest.distance);
+        }
+
+        // Selalu flush tiap tick; tanpa musuh sama sekali, tunggu beberapa tick baru kirim WAITING.
+        static int emptyStreak = 0;
+        std::printf("FRAME_END|\n");
+        if (!found_enemy && !anyEnemy) {
+            if (++emptyStreak >= 12) emit_waiting();
+        } else {
+            emptyStreak = 0;
+        }
+        std::fflush(stdout); usleep(33000); // ~30 FPS
+    }
+    return 0;
+}
